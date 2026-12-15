@@ -1,18 +1,358 @@
-const { Plugin, ItemView, FuzzySuggestModal } = require("obsidian");
+const { Plugin, ItemView, FuzzySuggestModal, TFile } = require("obsidian");
 
 const VIEW_TYPE_KNOWLEDGE_NAVIGATION = "knowledge-navigation-view";
 
 // Valoare specială: este afișată lista notițelor de nivel superior
 const TOP_LEVEL = "*";
 
+// Titlurile care încep cu "@" apar în arbore
+const HEADING_MARK = /^\s*@/;
+
+// Cât așteaptă pluginul după ultima modificare înainte să
+// actualizeze linkurile unui titlu redenumit (în milisecunde)
+const RENAME_DELAY = 3000;
+
+
+/* ---------- Funcții comune ---------- */
+
+// "@Header  1" -> "header 1" (fără @, fără caractere interzise în linkuri)
+function normalizeHeading(text) {
+    return String(text)
+        .replace(/^\s*@\s*/, "")
+        .replace(/[#|^\[\]]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+}
+
+// Toate [[linkurile]] dintr-un text (fără parantezele duble)
+function extractLinks(text) {
+    const links = [];
+    const regex = /\[\[([^\]]+)\]\]/g;
+    let match;
+
+    while ((match = regex.exec(text)) !== null) links.push(match[1]);
+
+    return links;
+}
+
+// "NOTE1#@header1|Alias" -> { filePart: "NOTE1", headingPart: "@header1" }
+function splitLink(inner) {
+    const main = inner.split("|")[0];
+    const hash = main.indexOf("#");
+
+    if (hash < 0) return { filePart: main.trim(), headingPart: "" };
+
+    const parts = main.slice(hash + 1).split("#");
+
+    return {
+        filePart: main.slice(0, hash).trim(),
+        headingPart: parts[parts.length - 1].trim()
+    };
+}
+
+function sameSnapshot(a, b) {
+    return a.length === b.length && a.every((item, i) => item.norm === b[i].norm);
+}
+
+
+/* ---------- Linkurile "parents::" ale titlurilor ---------- */
+
+class HeadingLinks {
+
+    constructor(plugin) {
+        this.plugin = plugin;
+        this.app = plugin.app;
+
+        this.entries = new Map();     // cale -> [{ line, norm, links }]
+        this.snapshots = new Map();   // cale -> [{ norm, raw }] (titlurile "@")
+        this.parsed = new Set();      // căile deja citite
+        this.pending = new Map();     // cale -> { base, timer }
+
+        this.loading = false;
+        this.reload = false;
+    }
+
+    getEntries(path) {
+        return this.entries.get(path) || [];
+    }
+
+    dispose() {
+        for (const pending of this.pending.values()) clearTimeout(pending.timer);
+        this.pending.clear();
+    }
+
+    // Citește titlurile "@" și linia "parents::" de sub fiecare
+    store(file, data, cache) {
+        const headings = (cache?.headings ?? [])
+            .filter(h => HEADING_MARK.test(h.heading));
+        const lines = data.split(/\r?\n/);
+        const entries = [];
+        const snapshot = [];
+
+        for (const h of headings) {
+            const line = h.position.start.line;
+            let links = [];
+
+            // Prima linie nevidă de sub titlu trebuie să fie "parents::"
+            for (let i = line + 1; i < lines.length; i++) {
+                const text = lines[i].trim();
+
+                if (!text) continue;
+
+                const match = /^parents::\s*(.*)$/i.exec(text);
+
+                if (match) links = extractLinks(match[1]);
+
+                break;
+            }
+
+            entries.push({ line, norm: normalizeHeading(h.heading), links });
+            snapshot.push({
+                norm: normalizeHeading(h.heading),
+                raw: h.heading.trim()
+            });
+        }
+
+        this.entries.set(file.path, entries);
+        this.snapshots.set(file.path, snapshot);
+        this.parsed.add(file.path);
+    }
+
+    // Citește notițele care nu au fost încă citite
+    async loadMissing() {
+        if (this.loading) {
+            this.reload = true;
+            return;
+        }
+
+        this.loading = true;
+
+        try {
+            do {
+                this.reload = false;
+                let loaded = false;
+
+                for (const file of this.app.vault.getMarkdownFiles()) {
+                    if (this.parsed.has(file.path)) continue;
+
+                    const cache = this.app.metadataCache.getFileCache(file);
+
+                    if (!cache) continue;
+
+                    const hasMarked = (cache.headings ?? [])
+                        .some(h => HEADING_MARK.test(h.heading));
+
+                    if (!hasMarked) {
+                        this.entries.set(file.path, []);
+                        this.snapshots.set(file.path, []);
+                        this.parsed.add(file.path);
+                        continue;
+                    }
+
+                    try {
+                        const data = await this.app.vault.cachedRead(file);
+
+                        // Între timp a venit o versiune mai nouă
+                        if (this.parsed.has(file.path)) continue;
+
+                        this.store(file, data, cache);
+                        loaded = true;
+                    } catch (error) {
+                        console.error("Knowledge Navigation: read failed", error);
+                    }
+                }
+
+                if (loaded) this.plugin.requestRefresh();
+            } while (this.reload);
+        } finally {
+            this.loading = false;
+        }
+    }
+
+    // Notița a fost modificată sau indexată din nou
+    onChanged(file, data, cache) {
+        if (file.extension !== "md") return;
+
+        const path = file.path;
+        const before = this.snapshots.get(path);
+        const oldSignature = JSON.stringify(this.entries.get(path) ?? []);
+
+        this.store(file, data, cache);
+
+        if (JSON.stringify(this.entries.get(path)) !== oldSignature) {
+            this.plugin.requestRefresh();
+        }
+
+        // Fără titlurile de dinainte nu avem cu ce compara
+        if (!before) return;
+
+        let pending = this.pending.get(path);
+
+        if (!pending && sameSnapshot(before, this.snapshots.get(path))) return;
+
+        // "base" = titlurile de dinaintea scrisului, păstrate până te oprești
+        if (!pending) {
+            pending = { base: before, timer: null };
+            this.pending.set(path, pending);
+        }
+
+        clearTimeout(pending.timer);
+        pending.timer = setTimeout(() => this.flush(path), RENAME_DELAY);
+    }
+
+    onDelete(file) {
+        this.forget(file.path);
+        this.plugin.requestRefresh();
+    }
+
+    onRename(file, oldPath) {
+        this.forget(oldPath);
+        this.plugin.requestRefresh();
+
+        // Notița redenumită este citită din nou
+        this.loadMissing();
+    }
+
+    forget(path) {
+        const pending = this.pending.get(path);
+
+        if (pending) clearTimeout(pending.timer);
+
+        this.pending.delete(path);
+        this.entries.delete(path);
+        this.snapshots.delete(path);
+        this.parsed.delete(path);
+    }
+
+
+    /* ---------- Titlu redenumit -> linkuri actualizate ---------- */
+
+    async flush(path) {
+        const pending = this.pending.get(path);
+
+        this.pending.delete(path);
+
+        if (!pending) return;
+
+        const file = this.app.vault.getAbstractFileByPath(path);
+
+        if (!(file instanceof TFile)) return;
+
+        const rename = this.detectRename(
+            pending.base,
+            this.snapshots.get(path) ?? []
+        );
+
+        if (!rename) return;
+
+        try {
+            await this.rewriteLinks(file, rename.oldNorm, rename.newRaw);
+        } catch (error) {
+            console.error("Knowledge Navigation: rename failed", error);
+        }
+    }
+
+    // Redenumire = același număr de titluri și exact unul cu text schimbat
+    detectRename(base, now) {
+        if (base.length !== now.length) return null;
+
+        let found = null;
+
+        for (let i = 0; i < base.length; i++) {
+            if (base[i].norm === now[i].norm) continue;
+
+            // Mai multe schimbări deodată: nu putem ști care e care
+            if (found) return null;
+
+            found = { oldNorm: base[i].norm, newRaw: now[i].raw, newNorm: now[i].norm };
+        }
+
+        if (!found || !found.oldNorm || !found.newNorm) return null;
+
+        // Două titluri cu același nume în notiță: nu știm la care duceau linkurile
+        if (base.filter(item => item.norm === found.oldNorm).length > 1) {
+            return null;
+        }
+
+        return found;
+    }
+
+    async rewriteLinks(target, oldNorm, newRaw) {
+        for (const file of this.app.vault.getMarkdownFiles()) {
+            const entries = this.entries.get(file.path);
+
+            if (!entries) continue;
+
+            const used = entries.some(entry =>
+                entry.links.some(link =>
+                    this.pointsTo(link, file.path, target, oldNorm)
+                )
+            );
+
+            if (!used) continue;
+
+            await this.app.vault.process(file, content =>
+                this.rewriteContent(content, file.path, target, oldNorm, newRaw)
+            );
+        }
+    }
+
+    // Linkul arată spre titlul (vechi) din notița "target"?
+    pointsTo(inner, sourcePath, target, oldNorm) {
+        const { filePart, headingPart } = splitLink(inner);
+
+        if (!headingPart || headingPart.startsWith("^")) return false;
+        if (normalizeHeading(headingPart) !== oldNorm) return false;
+
+        const dest = filePart
+            ? this.app.metadataCache.getFirstLinkpathDest(filePart, sourcePath)
+            : this.app.vault.getAbstractFileByPath(sourcePath);
+
+        return !!dest && dest.path === target.path;
+    }
+
+    rewriteContent(content, sourcePath, target, oldNorm, newRaw) {
+        return content.split("\n").map(line => {
+            if (!/^\s*parents::/i.test(line)) return line;
+
+            return line.replace(/\[\[([^\]]+)\]\]/g, (match, inner) => {
+                if (!this.pointsTo(inner, sourcePath, target, oldNorm)) {
+                    return match;
+                }
+
+                const bar = inner.indexOf("|");
+                const alias = bar >= 0 ? inner.slice(bar) : "";
+                const main = bar >= 0 ? inner.slice(0, bar) : inner;
+                const hash = main.lastIndexOf("#");
+                const oldHeading = main.slice(hash + 1);
+
+                // Păstrează stilul: cu @ dacă și linkul vechi avea @
+                let heading = HEADING_MARK.test(oldHeading)
+                    ? newRaw
+                    : newRaw.replace(/^\s*@\s*/, "");
+
+                heading = heading
+                    .replace(/[#|^\[\]]/g, " ")
+                    .replace(/\s+/g, " ")
+                    .trim();
+
+                return `[[${main.slice(0, hash + 1)}${heading}${alias}]]`;
+            });
+        }).join("\n");
+    }
+}
+
 
 class KnowledgeNavigationView extends ItemView {
 
-    constructor(leaf) {
+    constructor(leaf, plugin) {
         super(leaf);
 
-        this.childrenByParent = new Map();   // cale părinte -> copii
-        this.parentsByPage = new Map();      // cale pagină -> părinți
+        this.plugin = plugin;
+        this.childrenByParent = new Map();   // cale părinte -> notițe copil
+        this.parentsByPage = new Map();      // cale pagină -> părinți (notițe)
+        this.headingChildren = new Map();    // id părinte -> titluri copil
         this.followNextNote = false;         // true doar când nu e nicio notiță deschisă
         this.commonTree = this.newTree();    // arborele comun
         this.tabTrees = new WeakMap();       // tab -> arbore propriu
@@ -184,8 +524,9 @@ class KnowledgeNavigationView extends ItemView {
 
     /* ---------- Deschidere notițe ---------- */
 
-    // În tabul pe care lucrezi; arborele rămâne cel dat
-    async openInCurrentTab(file, tree = this.getTree()) {
+    // În tabul pe care lucrezi; arborele rămâne cel dat.
+    // eState = { line } deschide notița direct la un titlu.
+    async openInCurrentTab(file, tree = this.getTree(), eState) {
         let leaf = this.getCurrentTab();
         const type = leaf?.view.getViewType();
 
@@ -197,11 +538,11 @@ class KnowledgeNavigationView extends ItemView {
             leaf = this.app.workspace.getLeaf(false);
         }
 
-        await this.openInLeaf(file, leaf, tree);
+        await this.openInLeaf(file, leaf, tree, eState);
     }
 
     // Tab nou cu o copie a arborelui din care vii
-    async openInNewTab(file, tree) {
+    async openInNewTab(file, tree, eState) {
         const current = this.getTree();
 
         if (!tree) {
@@ -210,10 +551,12 @@ class KnowledgeNavigationView extends ItemView {
                 : this.newTree(current.root, new Map(current.openState));
         }
 
-        await this.openInLeaf(file, this.app.workspace.getLeaf("tab"), tree);
+        await this.openInLeaf(
+            file, this.app.workspace.getLeaf("tab"), tree, eState
+        );
     }
 
-    async openInLeaf(file, leaf, tree) {
+    async openInLeaf(file, leaf, tree, eState) {
         if (!leaf) return;
 
         this.followNextNote = false;
@@ -222,12 +565,12 @@ class KnowledgeNavigationView extends ItemView {
         else this.tabTrees.set(leaf, tree);
 
         this.currentTab = leaf;
-        await leaf.openFile(file);
+        await leaf.openFile(file, eState ? { eState } : undefined);
         this.showTabTree();
     }
 
 
-    /* ---------- Ierarhia (doar din proprietatea "parents") ---------- */
+    /* ---------- Ierarhia (proprietatea "parents" + titlurile "@") ---------- */
 
     // [[Folder/Physics#Titlu|Alias]] -> Folder/Physics
     extractLinkPath(value) {
@@ -247,6 +590,22 @@ class KnowledgeNavigationView extends ItemView {
         return this.app.vault
             .getMarkdownFiles()
             .map(file => ({ file }));
+    }
+
+    // Titlurile care încep cu "@", în ordinea din notiță
+    getSelectedHeadings(file) {
+        const headings = this.app.metadataCache.getFileCache(file)?.headings;
+
+        if (!headings) return [];
+
+        return headings
+            .filter(h => HEADING_MARK.test(h.heading))
+            .map(h => ({
+                raw: h.heading.trim(),
+                text: h.heading.replace(/^\s*@\s*/, "").trim(),
+                level: h.level,
+                line: h.position.start.line
+            }));
     }
 
     buildParentIndex(pages) {
@@ -306,11 +665,186 @@ class KnowledgeNavigationView extends ItemView {
             );
         }
 
-        return { childrenByParent, parentsByPage };
+        const headingChildren = this.buildHeadingIndex(
+            pages, pageByPath, pageByBasename, parentsByPage
+        );
+
+        return { childrenByParent, parentsByPage, headingChildren };
     }
 
+    // Cine sunt copiii fiecărei notițe și fiecărui titlu (id părinte -> titluri)
+    buildHeadingIndex(pages, pageByPath, pageByBasename, parentsByPage) {
+        const nodesByFile = new Map();   // cale -> titluri
+        const parentIds = new Map();     // id titlu -> id-uri părinți
+
+        // 1. Părintele natural: titlul de nivel mai mic de deasupra, altfel notița
+        for (const page of pages) {
+            const path = page.file.path;
+            const nodes = this.getSelectedHeadings(page.file).map((h, i) => ({
+                kind: "heading",
+                id: `${path}#${i}`,
+                file: page.file,
+                ...h
+            }));
+            const stack = [];
+
+            for (const node of nodes) {
+                while (
+                    stack.length && stack[stack.length - 1].level >= node.level
+                ) {
+                    stack.pop();
+                }
+
+                parentIds.set(node.id, [
+                    stack.length ? stack[stack.length - 1].id : path
+                ]);
+                stack.push(node);
+            }
+
+            nodesByFile.set(path, nodes);
+        }
+
+        // Este "ancestorId" printre strămoșii lui "startId"? (previne ciclurile)
+        const isBelow = (startId, ancestorId) => {
+            const seen = new Set();
+            const todo = [startId];
+
+            while (todo.length) {
+                const id = todo.pop();
+
+                if (id === ancestorId) return true;
+                if (seen.has(id)) continue;
+
+                seen.add(id);
+
+                const ups = parentIds.has(id)
+                    ? parentIds.get(id)
+                    : (parentsByPage.get(id) || []).map(p => p.file.path);
+
+                todo.push(...ups);
+            }
+
+            return false;
+        };
+
+        // [[NOTE#@titlu]] -> id titlu; [[NOTE]] -> calea notiței
+        const resolve = (inner, sourcePath) => {
+            const { filePart, headingPart } = splitLink(inner);
+
+            if (headingPart.startsWith("^")) return null;
+
+            let file = null;
+
+            if (!filePart) {
+                file = pageByPath.get(sourcePath)?.file;
+            } else {
+                const dest = this.app.metadataCache
+                    .getFirstLinkpathDest(filePart, sourcePath);
+
+                file = (dest && pageByPath.get(dest.path)?.file) ||
+                    pageByBasename.get(filePart)?.file || null;
+            }
+
+            if (!file) return null;
+            if (!headingPart) return file.path;
+
+            const wanted = normalizeHeading(headingPart);
+            const node = (nodesByFile.get(file.path) || [])
+                .find(n => normalizeHeading(n.raw) === wanted);
+
+            return node ? node.id : null;
+        };
+
+        // 2. Linia "parents::" mută titlul sub părinții ei
+        for (const page of pages) {
+            const path = page.file.path;
+            const entries = this.plugin.headingLinks.getEntries(path);
+
+            if (!entries.length) continue;
+
+            for (const node of nodesByFile.get(path) || []) {
+                const norm = normalizeHeading(node.raw);
+                const entry = entries
+                    .find(e => e.line === node.line && e.norm === norm);
+
+                if (!entry) continue;
+
+                const targets = [];
+
+                for (const inner of entry.links) {
+                    const id = resolve(inner, path);
+
+                    // Negăsit, duplicat sau ar crea un ciclu
+                    if (!id || targets.includes(id) || isBelow(id, node.id)) {
+                        continue;
+                    }
+
+                    targets.push(id);
+                }
+
+                // Niciun link valid: titlul rămâne la locul lui
+                if (targets.length) parentIds.set(node.id, targets);
+            }
+        }
+
+        const headingChildren = new Map();
+
+        for (const nodes of nodesByFile.values()) {
+            for (const node of nodes) {
+                for (const parentId of parentIds.get(node.id)) {
+                    if (!headingChildren.has(parentId)) {
+                        headingChildren.set(parentId, []);
+                    }
+
+                    headingChildren.get(parentId).push(node);
+                }
+            }
+        }
+
+        for (const list of headingChildren.values()) {
+            list.sort((a, b) =>
+                a.file.basename.localeCompare(b.file.basename) ||
+                a.file.path.localeCompare(b.file.path) ||
+                a.line - b.line
+            );
+        }
+
+        return headingChildren;
+    }
+
+    getNodeId(node) {
+        return node.kind === "heading" ? node.id : node.file.path;
+    }
+
+    // Notițele copil ale unei notițe
     getChildren(page) {
         return this.childrenByParent.get(page.file.path) || [];
+    }
+
+    // Tot ce apare sub un rând: întâi titlurile, apoi notițele copil
+    getChildNodes(node) {
+        const headings = this.headingChildren.get(this.getNodeId(node)) || [];
+        const notes = node.kind === "heading" ? [] : this.getChildren(node);
+
+        return [...headings, ...notes];
+    }
+
+    // Câte titluri sunt sub rând (la orice nivel)
+    countHeadings(node) {
+        const list = this.headingChildren.get(this.getNodeId(node)) || [];
+
+        return list.reduce(
+            (sum, heading) => sum + 1 + this.countHeadings(heading), 0
+        );
+    }
+
+    // Notiță: "(1N 3H)"; titlu: "(2H)"
+    getCountText(node) {
+        const headings = this.countHeadings(node);
+
+        if (node.kind === "heading") return `(${headings}H)`;
+
+        return `(${this.getChildren(node).length}N ${headings}H)`;
     }
 
     // Primul părinte, folosit pentru navigarea înapoi
@@ -339,7 +873,10 @@ class KnowledgeNavigationView extends ItemView {
 
     /* ---------- Click-uri ---------- */
 
-    bindNoteActions(element, file) {
+    // "line" = linia titlului; fără el, se deschide notița de la început
+    bindNoteActions(element, file, line) {
+        const eState = line === undefined ? undefined : { line };
+
         // Click stânga: deschide pagina în tabul curent
         element.addEventListener("click", async event => {
             event.preventDefault();
@@ -347,9 +884,9 @@ class KnowledgeNavigationView extends ItemView {
 
             // Ctrl/Cmd + click: tab nou
             if (event.ctrlKey || event.metaKey) {
-                await this.openInNewTab(file);
+                await this.openInNewTab(file, undefined, eState);
             } else {
-                await this.openInCurrentTab(file);
+                await this.openInCurrentTab(file, undefined, eState);
             }
         });
 
@@ -364,10 +901,10 @@ class KnowledgeNavigationView extends ItemView {
 
             event.preventDefault();
             event.stopPropagation();
-            await this.openInNewTab(file);
+            await this.openInNewTab(file, undefined, eState);
         });
 
-        // Click dreapta: schimbă rădăcina
+        // Click dreapta: schimbă rădăcina (pe un titlu: notița lui)
         element.addEventListener("contextmenu", async event => {
             event.preventDefault();
             event.stopPropagation();
@@ -378,10 +915,10 @@ class KnowledgeNavigationView extends ItemView {
 
     /* ---------- Afișare ---------- */
 
-    createNoteCount(parent, count) {
+    createNoteCount(parent, text) {
         const element = parent.createEl("span");
 
-        element.textContent = ` (${count}N)`;
+        element.textContent = ` ${text}`;
         element.style.marginLeft = "4px";
         element.style.color = "var(--text-muted)";
         element.style.fontSize = "0.85em";
@@ -400,6 +937,7 @@ class KnowledgeNavigationView extends ItemView {
 
         this.childrenByParent = indexes.childrenByParent;
         this.parentsByPage = indexes.parentsByPage;
+        this.headingChildren = indexes.headingChildren;
 
         const tree = this.getTree();
         this.shownTree = tree;
@@ -469,7 +1007,7 @@ class KnowledgeNavigationView extends ItemView {
             link.style.cursor = "pointer";
             link.style.textDecoration = "none";
 
-            this.createNoteCount(row, this.getChildren(ancestor).length);
+            this.createNoteCount(row, this.getCountText(ancestor));
 
             this.bindNoteActions(arrow, ancestor.file);
             this.bindNoteActions(link, ancestor.file);
@@ -483,14 +1021,18 @@ class KnowledgeNavigationView extends ItemView {
         });
     }
 
-    renderNode(container, page, level, path = new Set()) {
+    // "node" este o notiță ({ file }) sau un titlu ({ kind: "heading", ... })
+    renderNode(container, node, level, path = new Set()) {
+        const id = this.getNodeId(node);
+
         // Previne relațiile circulare
-        if (path.has(page.file.path)) return;
+        if (path.has(id)) return;
 
         const nextPath = new Set(path);
-        nextPath.add(page.file.path);
+        nextPath.add(id);
 
-        const children = this.getChildren(page);
+        const isHeading = node.kind === "heading";
+        const children = this.getChildNodes(node);
         const hasChildren = children.length > 0;
 
         const key = [...nextPath].join(">");
@@ -535,15 +1077,20 @@ class KnowledgeNavigationView extends ItemView {
         }
 
         const link = content.createEl("a");
+        const href = isHeading
+            ? `${node.file.path}#${node.raw}`
+            : node.file.path;
 
         link.className = "internal-link";
-        link.textContent = page.file.basename;
-        link.dataset.href = page.file.path;
-        link.href = page.file.path;
+        link.textContent = isHeading
+            ? (node.text || node.raw)
+            : node.file.basename;
+        link.dataset.href = href;
+        link.href = href;
         link.style.cursor = "pointer";
 
-        this.createNoteCount(content, children.length);
-        this.bindNoteActions(link, page.file);
+        this.createNoteCount(content, this.getCountText(node));
+        this.bindNoteActions(link, node.file, isHeading ? node.line : undefined);
 
         if (!hasChildren) return;
 
@@ -729,9 +1276,12 @@ class PageSearchModal extends FuzzySuggestModal {
 module.exports = class KnowledgeNavigationPlugin extends Plugin {
 
     async onload() {
+        this.headingLinks = new HeadingLinks(this);
+        this.refreshTimer = null;
+
         this.registerView(
             VIEW_TYPE_KNOWLEDGE_NAVIGATION,
-            leaf => new KnowledgeNavigationView(leaf)
+            leaf => new KnowledgeNavigationView(leaf, this)
         );
 
         this.addRibbonIcon(
@@ -751,6 +1301,46 @@ module.exports = class KnowledgeNavigationPlugin extends Plugin {
             name: "Search page",
             callback: () => new PageSearchModal(this).open()
         });
+
+        // Liniile "parents::" de sub titluri și redenumirile
+        this.registerEvent(
+            this.app.metadataCache.on("changed", (file, data, cache) =>
+                this.headingLinks.onChanged(file, data, cache)
+            )
+        );
+        this.registerEvent(
+            this.app.metadataCache.on("resolved", () =>
+                this.headingLinks.loadMissing()
+            )
+        );
+        this.registerEvent(
+            this.app.vault.on("delete", file =>
+                this.headingLinks.onDelete(file)
+            )
+        );
+        this.registerEvent(
+            this.app.vault.on("rename", (file, oldPath) =>
+                this.headingLinks.onRename(file, oldPath)
+            )
+        );
+
+        this.app.workspace.onLayoutReady(() => this.headingLinks.loadMissing());
+    }
+
+    onunload() {
+        this.headingLinks.dispose();
+        clearTimeout(this.refreshTimer);
+    }
+
+    // Redesenează arborele (grupează mai multe cereri apropiate)
+    requestRefresh() {
+        clearTimeout(this.refreshTimer);
+
+        this.refreshTimer = setTimeout(() => {
+            this.app.workspace
+                .getLeavesOfType(VIEW_TYPE_KNOWLEDGE_NAVIGATION)
+                .forEach(leaf => leaf.view?.renderNavigation?.());
+        }, 100);
     }
 
     async openFromSearch(file, inNewTab, changeTree) {
