@@ -1,339 +1,335 @@
-const { Plugin, ItemView } = require("obsidian");
+const { Plugin, ItemView, FuzzySuggestModal } = require("obsidian");
 
-const VIEW_TYPE_KNOWLEDGE_NAVIGATION =
-    "knowledge-navigation-view";
+const VIEW_TYPE_KNOWLEDGE_NAVIGATION = "knowledge-navigation-view";
 
-const ROOT_KEY =
-    "obsidian-knowledge-navigation-root";
-
-
-/*
- * =============================================================
- * MOBILE GESTURE SETTINGS
- * =============================================================
- *
- * Less than 1 second:
- *     Normal tap -> open page
- *
- * 1 to 2 seconds:
- *     Change navigation root
- *
- * 2 seconds or more:
- *     Open in new pane/tab
- *
- * Movement greater than MOBILE_MOVE_THRESHOLD
- * cancels the gesture so scrolling does not trigger it.
- */
-
-const MOBILE_ROOT_PRESS_TIME = 1000;
-const MOBILE_NEW_PANE_PRESS_TIME = 2000;
-const MOBILE_MOVE_THRESHOLD = 10;
+// Valoare specială: este afișată lista notițelor de nivel superior
+const TOP_LEVEL = "*";
 
 
 class KnowledgeNavigationView extends ItemView {
 
     constructor(leaf) {
-
         super(leaf);
 
-        /*
-         * parent path -> children
-         */
-
-        this.childrenByParent = new Map();
-
-
-        /*
-         * page path -> parents
-         */
-
-        this.parentsByPage = new Map();
-
-
-        /*
-         * The next active-leaf-change was caused
-         * intentionally by a right-click or mobile
-         * root gesture.
-         */
-
-        this.ignoreNextActiveLeafChange = false;
+        this.childrenByParent = new Map();   // cale părinte -> copii
+        this.parentsByPage = new Map();      // cale pagină -> părinți
+        this.followNextNote = false;         // true doar când nu e nicio notiță deschisă
+        this.commonTree = this.newTree();    // arborele comun
+        this.tabTrees = new WeakMap();       // tab -> arbore propriu
+        this.shownTree = null;               // arborele afișat acum
+        this.currentTab = null;              // tabul cu notița curentă
+        this.openTabs = new Set();           // taburile deschise
     }
 
-
     getViewType() {
-
         return VIEW_TYPE_KNOWLEDGE_NAVIGATION;
     }
 
-
     getDisplayText() {
-
         return "Knowledge Navigation";
     }
 
-
     getIcon() {
-
         return "network";
     }
 
-
     async onOpen() {
-
-        /*
-         * Initial render.
-         */
+        this.followNextNote = !this.app.workspace.getActiveFile();
 
         this.renderNavigation();
 
-
-        /*
-         * Re-render after Obsidian resolves links.
-         */
-
+        // Arborele NU urmează notița selectată. Doar după ce ai închis
+        // toate notițele, prima notiță deschisă îl reconstruiește.
         this.registerEvent(
-            this.app.metadataCache.on(
-                "resolved",
-                () => {
-                    this.renderNavigation();
-                }
-            )
+            this.app.workspace.on("file-open", file => {
+                if (!this.followNextNote) return;
+                if (!file || file.extension !== "md") return;
+
+                this.followNextNote = false;
+                this.commonTree.root = null;
+                this.renderNavigation();
+            })
         );
 
+        this.openTabs = this.getMainTabs();
 
-        /*
-         * =====================================================
-         * ACTIVE PAGE CHANGE
-         * =====================================================
-         *
-         * This is what makes the tree follow the page
-         * when the user navigates somewhere else in Obsidian.
-         *
-         * Examples:
-         *
-         * - Clicking a link in a note
-         * - Clicking a backlink
-         * - Opening another tab
-         * - Using search
-         * - Using Obsidian navigation
-         * - Opening a note from another plugin
-         */
-
+        // Ai închis un tab (o notiță): arborele revine la normal
         this.registerEvent(
-            this.app.workspace.on(
-                "active-leaf-change",
-                () => {
+            this.app.workspace.on("layout-change", () => {
+                const tabs = this.getMainTabs();
+                const closed = [...this.openTabs].some(tab => !tabs.has(tab));
+                const empty =
+                    !this.app.workspace.getLeavesOfType("markdown").length;
 
-                    /*
-                     * A right-click or mobile root gesture
-                     * intentionally changed the page.
-                     *
-                     * Keep the manually selected root.
-                     */
+                this.openTabs = tabs;
 
-                    if (
-                        this.ignoreNextActiveLeafChange
-                    ) {
+                if (!closed && !(empty && !this.followNextNote)) return;
 
-                        this.ignoreNextActiveLeafChange =
-                            false;
-
-                        this.renderNavigation();
-
-                        return;
-                    }
-
-
-                    /*
-                     * Normal navigation outside the tree.
-                     *
-                     * Follow the newly active page.
-                     */
-
-                    this.clearRootPath();
-
-                    this.renderNavigation();
+                if (empty) {
+                    this.followNextNote = true;
+                    this.tabTrees = new WeakMap();
                 }
-            )
+
+                if (!tabs.has(this.currentTab)) this.currentTab = null;
+
+                this.commonTree = this.newTree();
+                this.renderNavigation();
+            })
         );
 
-
-        /*
-         * Re-render when notes change.
-         */
-
+        // Alt tab: afișează arborele acelui tab
         this.registerEvent(
-            this.app.vault.on(
-                "modify",
-                () => {
-                    this.renderNavigation();
-                }
-            )
+            this.app.workspace.on("active-leaf-change", leaf => {
+                const { leftSplit, rightSplit } = this.app.workspace;
+                const side = [leftSplit, rightSplit];
+
+                // Click în panourile laterale: tabul curent rămâne
+                if (!leaf || side.includes(leaf.getRoot())) return;
+
+                this.currentTab = leaf;
+                this.showTabTree();
+            })
         );
 
-
-        /*
-         * Re-render when notes are created.
-         */
-
+        // Rădăcina redenumită sau mutată rămâne rădăcină
         this.registerEvent(
-            this.app.vault.on(
-                "create",
-                () => {
-                    this.renderNavigation();
-                }
-            )
+            this.app.vault.on("rename", (file, oldPath) => {
+                const update = tree => {
+                    if (tree?.root === oldPath) tree.root = file.path;
+                };
+
+                update(this.commonTree);
+                this.app.workspace.iterateAllLeaves(
+                    leaf => update(this.tabTrees.get(leaf))
+                );
+                this.renderNavigation();
+            })
         );
 
+        const refresh = () => this.renderNavigation();
 
-        /*
-         * Re-render when notes are deleted.
-         */
-
-        this.registerEvent(
-            this.app.vault.on(
-                "delete",
-                () => {
-                    this.renderNavigation();
-                }
-            )
-        );
+        this.registerEvent(this.app.metadataCache.on("resolved", refresh));
+        this.registerEvent(this.app.vault.on("modify", refresh));
+        this.registerEvent(this.app.vault.on("create", refresh));
+        this.registerEvent(this.app.vault.on("delete", refresh));
     }
-
 
     async onClose() {
     }
 
 
-    /*
-     * =========================================================
-     * CURRENT PAGE
-     * =========================================================
-     */
+    /* ---------- Pagina curentă și rădăcina ---------- */
 
     getCurrentPage() {
+        const file = this.app.workspace.getActiveFile();
 
-        const activeFile =
-            this.app.workspace.getActiveFile();
+        if (!file || file.extension !== "md") return null;
 
-        if (!activeFile) {
-            return null;
-        }
+        return { file };
+    }
 
+    getMainTabs() {
+        const tabs = new Set();
+
+        this.app.workspace.iterateRootLeaves(leaf => {
+            tabs.add(leaf);
+        });
+
+        return tabs;
+    }
+
+    newTree(root = null, openState = new Map()) {
+        return { root, openState };
+    }
+
+    // Tabul cu notița pe care lucrezi (nu panoul lateral)
+    getCurrentTab() {
+        return this.currentTab || this.app.workspace.getMostRecentLeaf();
+    }
+
+    getTree() {
+        return this.tabTrees.get(this.getCurrentTab()) || this.commonTree;
+    }
+
+    showTabTree() {
+        if (this.getTree() !== this.shownTree) this.renderNavigation();
+    }
+
+    // Arborele nou este doar pentru tabul în care ești
+    async setAsRoot(file) {
+        await this.openWithOwnTree(file, false);
+    }
+
+    // Deschide pagina și arată arborele ei (click dreapta, Ctrl+O)
+    async openWithOwnTree(file, inNewTab) {
+        const tree = this.newTree(file.path);
+
+        if (inNewTab) await this.openInNewTab(file, tree);
+        else await this.openInCurrentTab(file, tree);
+
+        const leaf = this.currentTab;
+        this.renderNavigation();
+
+        // Obsidian poate muta focusul înapoi după închiderea ferestrei:
+        // puțin mai târziu, revenim la tabul deschis și redesenăm
+        setTimeout(() => {
+            if (!leaf || !this.tabTrees.has(leaf)) return;
+
+            this.app.workspace.setActiveLeaf(leaf, { focus: true });
+            this.currentTab = leaf;
+            this.renderNavigation();
+        }, 150);
+    }
+
+
+    /* ---------- Deschidere notițe ---------- */
+
+    // În tabul pe care lucrezi; arborele rămâne cel dat
+    async openInCurrentTab(file, tree = this.getTree()) {
+        let leaf = this.getCurrentTab();
+        const type = leaf?.view.getViewType();
+
+        // Tab fixat (pinned) sau fără notiță: lasă Obsidian să aleagă
         if (
-            activeFile.extension !== "md"
+            !leaf || leaf.getViewState().pinned ||
+            (type !== "markdown" && type !== "empty")
         ) {
-            return null;
+            leaf = this.app.workspace.getLeaf(false);
         }
 
-        return {
-            file: activeFile
+        await this.openInLeaf(file, leaf, tree);
+    }
+
+    // Tab nou cu o copie a arborelui din care vii
+    async openInNewTab(file, tree) {
+        const current = this.getTree();
+
+        if (!tree) {
+            tree = current === this.commonTree
+                ? current
+                : this.newTree(current.root, new Map(current.openState));
+        }
+
+        await this.openInLeaf(file, this.app.workspace.getLeaf("tab"), tree);
+    }
+
+    async openInLeaf(file, leaf, tree) {
+        if (!leaf) return;
+
+        this.followNextNote = false;
+
+        if (tree === this.commonTree) this.tabTrees.delete(leaf);
+        else this.tabTrees.set(leaf, tree);
+
+        this.currentTab = leaf;
+        await leaf.openFile(file);
+        this.showTabTree();
+    }
+
+
+    /* ---------- Ierarhia (doar din proprietatea "parents") ---------- */
+
+    // [[Folder/Physics#Titlu|Alias]] -> Folder/Physics
+    extractLinkPath(value) {
+        if (!value) return "";
+
+        return String(value)
+            .trim()
+            .replace(/^["']|["']$/g, "")
+            .replace(/^\[\[/, "")
+            .replace(/\]\]$/, "")
+            .split("|")[0]
+            .split("#")[0]
+            .trim();
+    }
+
+    getPages() {
+        return this.app.vault
+            .getMarkdownFiles()
+            .map(file => ({ file }));
+    }
+
+    buildParentIndex(pages) {
+        const childrenByParent = new Map();
+        const parentsByPage = new Map();
+        const pageByPath = new Map();
+        const pageByBasename = new Map();
+
+        for (const page of pages) {
+            pageByPath.set(page.file.path, page);
+            pageByBasename.set(page.file.basename, page);
+        }
+
+        const addUnique = (map, key, page) => {
+            if (!map.has(key)) map.set(key, []);
+
+            const list = map.get(key);
+
+            if (!list.some(item => item.file.path === page.file.path)) {
+                list.push(page);
+            }
         };
-    }
 
+        for (const page of pages) {
+            const property = this.app.metadataCache
+                .getFileCache(page.file)?.frontmatter?.parents;
 
-    /*
-     * =========================================================
-     * ROOT STORAGE
-     * =========================================================
-     */
+            if (property === undefined || property === null) continue;
 
-    getRootPath() {
+            const parents = Array.isArray(property) ? property : [property];
 
-        return sessionStorage.getItem(
-            ROOT_KEY
-        );
-    }
+            for (const parent of parents) {
+                const parentPath = this.extractLinkPath(parent);
 
+                if (!parentPath) continue;
 
-    setRootPath(path) {
+                const parentFile = this.app.metadataCache
+                    .getFirstLinkpathDest(parentPath, page.file.path);
 
-        sessionStorage.setItem(
-            ROOT_KEY,
-            path
-        );
-    }
+                const parentPage =
+                    (parentFile && pageByPath.get(parentFile.path)) ||
+                    pageByBasename.get(parentPath);
 
+                // Negăsit sau pagina este propriul părinte
+                if (!parentPage || parentPage.file.path === page.file.path) {
+                    continue;
+                }
 
-    clearRootPath() {
-
-        sessionStorage.removeItem(
-            ROOT_KEY
-        );
-    }
-
-
-    /*
-     * =========================================================
-     * GET PARENT
-     * =========================================================
-     */
-
-    getParentPage(page) {
-
-        const parents =
-            this.parentsByPage.get(
-                page.file.path
-            );
-
-        if (
-            !parents ||
-            parents.length === 0
-        ) {
-            return null;
+                addUnique(childrenByParent, parentPage.file.path, page);
+                addUnique(parentsByPage, page.file.path, parentPage);
+            }
         }
 
-        return parents[0] || null;
+        for (const children of childrenByParent.values()) {
+            children.sort((a, b) =>
+                a.file.basename.localeCompare(b.file.basename)
+            );
+        }
+
+        return { childrenByParent, parentsByPage };
     }
 
+    getChildren(page) {
+        return this.childrenByParent.get(page.file.path) || [];
+    }
 
-    /*
-     * =========================================================
-     * FIND ANCESTORS
-     * =========================================================
-     */
+    // Primul părinte, folosit pentru navigarea înapoi
+    getParentPage(page) {
+        return this.parentsByPage.get(page.file.path)?.[0] || null;
+    }
 
-    getAncestorPages(
-        page,
-        maxDepth = 2
-    ) {
-
+    getAncestorPages(page, maxDepth = 2) {
         const ancestors = [];
-
+        const visited = new Set();
         let current = page;
 
-        const visited = new Set();
+        while (current && ancestors.length < maxDepth) {
+            const parent = this.getParentPage(current);
 
-        while (
-            current &&
-            ancestors.length < maxDepth
-        ) {
+            if (!parent || visited.has(parent.file.path)) break;
 
-            const parent =
-                this.getParentPage(
-                    current
-                );
-
-            if (!parent) {
-                break;
-            }
-
-            if (
-                visited.has(
-                    parent.file.path
-                )
-            ) {
-                break;
-            }
-
-            visited.add(
-                parent.file.path
-            );
-
-            ancestors.push(
-                parent
-            );
-
+            visited.add(parent.file.path);
+            ancestors.push(parent);
             current = parent;
         }
 
@@ -341,1872 +337,461 @@ class KnowledgeNavigationView extends ItemView {
     }
 
 
-    /*
-     * =========================================================
-     * HANDLE MOBILE GESTURE
-     * =========================================================
-     *
-     * This handles:
-     *
-     * Tap:
-     *     < 1 second
-     *
-     * Medium hold:
-     *     1–2 seconds
-     *
-     * Long hold:
-     *     2+ seconds
-     *
-     * Movement cancels the gesture.
-     */
+    /* ---------- Click-uri ---------- */
 
-    addMobileGesture(
-        element,
-        file,
-        options = {}
-    ) {
+    bindNoteActions(element, file) {
+        // Click stânga: deschide pagina în tabul curent
+        element.addEventListener("click", async event => {
+            event.preventDefault();
+            event.stopPropagation();
 
-        let touchStartTime = 0;
-
-        let touchStartX = 0;
-
-        let touchStartY = 0;
-
-        let touchMoved = false;
-
-        let gestureHandled = false;
-
-
-        /*
-         * TOUCH START
-         */
-
-        element.addEventListener(
-            "touchstart",
-            event => {
-
-                if (
-                    event.touches.length !== 1
-                ) {
-                    return;
-                }
-
-
-                const touch =
-                    event.touches[0];
-
-
-                touchStartTime =
-                    Date.now();
-
-
-                touchStartX =
-                    touch.clientX;
-
-
-                touchStartY =
-                    touch.clientY;
-
-
-                touchMoved =
-                    false;
-
-
-                gestureHandled =
-                    false;
-            },
-            {
-                passive: true
+            // Ctrl/Cmd + click: tab nou
+            if (event.ctrlKey || event.metaKey) {
+                await this.openInNewTab(file);
+            } else {
+                await this.openInCurrentTab(file);
             }
-        );
-
-
-        /*
-         * TOUCH MOVE
-         *
-         * If the finger moves, this is probably
-         * scrolling rather than a long press.
-         */
-
-        element.addEventListener(
-            "touchmove",
-            event => {
-
-                if (
-                    !touchStartTime
-                ) {
-                    return;
-                }
-
-
-                const touch =
-                    event.touches[0];
-
-
-                if (!touch) {
-                    return;
-                }
-
-
-                const movementX =
-                    Math.abs(
-                        touch.clientX -
-                        touchStartX
-                    );
-
-
-                const movementY =
-                    Math.abs(
-                        touch.clientY -
-                        touchStartY
-                    );
-
-
-                if (
-                    movementX >
-                        MOBILE_MOVE_THRESHOLD ||
-                    movementY >
-                        MOBILE_MOVE_THRESHOLD
-                ) {
-
-                    touchMoved =
-                        true;
-                }
-            },
-            {
-                passive: true
-            }
-        );
-
-
-        /*
-         * TOUCH CANCEL
-         */
-
-        element.addEventListener(
-            "touchcancel",
-            () => {
-
-                touchStartTime =
-                    0;
-
-                touchMoved =
-                    true;
-
-                gestureHandled =
-                    true;
-            }
-        );
-
-
-        /*
-         * TOUCH END
-         */
-
-        element.addEventListener(
-            "touchend",
-            async event => {
-
-                if (
-                    !touchStartTime
-                ) {
-                    return;
-                }
-
-
-                const duration =
-                    Date.now() -
-                    touchStartTime;
-
-
-                const touch =
-                    event.changedTouches[0];
-
-
-                if (!touch) {
-
-                    touchStartTime =
-                        0;
-
-                    return;
-                }
-
-
-                const movementX =
-                    Math.abs(
-                        touch.clientX -
-                        touchStartX
-                    );
-
-
-                const movementY =
-                    Math.abs(
-                        touch.clientY -
-                        touchStartY
-                    );
-
-
-                touchStartTime =
-                    0;
-
-
-                /*
-                 * Finger moved:
-                 * this was scrolling.
-                 */
-
-                if (
-                    touchMoved ||
-                    movementX >
-                        MOBILE_MOVE_THRESHOLD ||
-                    movementY >
-                        MOBILE_MOVE_THRESHOLD
-                ) {
-
-                    return;
-                }
-
-
-                /*
-                 * Prevent the normal browser/Obsidian
-                 * click from firing after our gesture.
-                 */
-
-                event.preventDefault();
-
-                event.stopPropagation();
-
-
-                /*
-                 * =================================================
-                 * 2+ SECONDS
-                 *
-                 * Open in new pane.
-                 * =================================================
-                 */
-
-                if (
-                    duration >=
-                    MOBILE_NEW_PANE_PRESS_TIME
-                ) {
-
-                    gestureHandled =
-                        true;
-
-
-                    await this.openInNewPane(
-                        file
-                    );
-
-                    return;
-                }
-
-
-                /*
-                 * =================================================
-                 * 1–2 SECONDS
-                 *
-                 * Change navigation root.
-                 * =================================================
-                 */
-
-                if (
-                    duration >=
-                    MOBILE_ROOT_PRESS_TIME
-                ) {
-
-                    gestureHandled =
-                        true;
-
-
-                    this.ignoreNextActiveLeafChange =
-                        true;
-
-
-                    this.setRootPath(
-                        file.path
-                    );
-
-
-                    await this.openInMainPane(
-                        file
-                    );
-
-
-                    this.renderNavigation();
-
-                    return;
-                }
-
-
-                /*
-                 * =================================================
-                 * LESS THAN 1 SECOND
-                 *
-                 * Normal tap.
-                 * =================================================
-                 */
-
-                if (
-                    options.onTap
-                ) {
-
-                    await options.onTap();
-                }
-            },
-            {
-                passive: false
-            }
-        );
-
-
-        /*
-         * Prevent a touch gesture that was already handled
-         * from triggering the normal click handler.
-         */
-
-        element.addEventListener(
-            "click",
-            event => {
-
-                if (
-                    gestureHandled
-                ) {
-
-                    event.preventDefault();
-
-                    event.stopPropagation();
-
-                    gestureHandled =
-                        false;
-                }
-            },
-            true
-        );
+        });
+
+        // Oprește derularea automată la apăsarea rotiței
+        element.addEventListener("mousedown", event => {
+            if (event.button === 1) event.preventDefault();
+        });
+
+        // Click pe rotiță: tab nou
+        element.addEventListener("auxclick", async event => {
+            if (event.button !== 1) return;
+
+            event.preventDefault();
+            event.stopPropagation();
+            await this.openInNewTab(file);
+        });
+
+        // Click dreapta: schimbă rădăcina
+        element.addEventListener("contextmenu", async event => {
+            event.preventDefault();
+            event.stopPropagation();
+            await this.setAsRoot(file);
+        });
     }
 
 
-    /*
-     * =========================================================
-     * BACK NAVIGATION
-     * =========================================================
-     */
-
-    renderBackNavigation(
-        container,
-        currentPage
-    ) {
-
-        const ancestors =
-            this.getAncestorPages(
-                currentPage,
-                2
-            );
-
-        if (
-            ancestors.length === 0
-        ) {
-            return;
-        }
-
-
-        const backNav =
-            container.createDiv();
-
-        backNav.style.marginBottom =
-            "5px";
-
-
-        /*
-         * Parent -> Grandparent
-         *
-         * Reverse so highest category appears first.
-         */
-
-        const orderedAncestors =
-            [...ancestors].reverse();
-
-
-        orderedAncestors.forEach(
-            ancestor => {
-
-                const row =
-                    backNav.createDiv();
-
-                row.style.display =
-                    "flex";
-
-                row.style.alignItems =
-                    "center";
-
-                row.style.height =
-                    "23px";
-
-                row.style.minHeight =
-                    "23px";
-
-                row.style.padding =
-                    "0";
-
-
-                /*
-                 * =================================================
-                 * ARROW
-                 * =================================================
-                 */
-
-                const arrow =
-                    row.createEl(
-                        "span"
-                    );
-
-                arrow.textContent =
-                    "◀";
-
-                arrow.style.display =
-                    "inline-flex";
-
-                arrow.style.alignItems =
-                    "center";
-
-                arrow.style.justifyContent =
-                    "center";
-
-                arrow.style.width =
-                    "18px";
-
-                arrow.style.minWidth =
-                    "18px";
-
-                arrow.style.fontSize =
-                    "10px";
-
-                arrow.style.fontWeight =
-                    "bold";
-
-                arrow.style.color =
-                    "var(--text-muted)";
-
-                arrow.style.cursor =
-                    "pointer";
-
-
-                /*
-                 * =================================================
-                 * ANCESTOR LINK
-                 * =================================================
-                 */
-
-                const link =
-                    row.createEl(
-                        "a"
-                    );
-
-                link.textContent =
-                    ancestor.file.basename;
-
-                link.href =
-                    "#";
-
-                link.style.cursor =
-                    "pointer";
-
-                link.style.textDecoration =
-                    "none";
-
-
-                /*
-                 * Desktop left click.
-                 */
-
-                link.addEventListener(
-                    "click",
-                    async event => {
-
-                        if (
-                            event.ctrlKey ||
-                            event.metaKey ||
-                            event.shiftKey ||
-                            event.altKey
-                        ) {
-                            return;
-                        }
-
-
-                        event.preventDefault();
-
-
-                        await this.openInMainPane(
-                            ancestor.file
-                        );
-                    }
-                );
-
-
-                /*
-                 * Desktop middle click.
-                 */
-
-                link.addEventListener(
-                    "mousedown",
-                    async event => {
-
-                        if (
-                            event.button !== 1
-                        ) {
-                            return;
-                        }
-
-
-                        event.preventDefault();
-
-                        event.stopPropagation();
-
-
-                        await this.openInNewPane(
-                            ancestor.file
-                        );
-                    }
-                );
-
-
-                /*
-                 * Desktop right click.
-                 */
-
-                link.addEventListener(
-                    "contextmenu",
-                    async event => {
-
-                        event.preventDefault();
-
-                        event.stopPropagation();
-
-
-                        this.ignoreNextActiveLeafChange =
-                            true;
-
-
-                        this.setRootPath(
-                            ancestor.file.path
-                        );
-
-
-                        await this.openInMainPane(
-                            ancestor.file
-                        );
-
-
-                        this.renderNavigation();
-                    }
-                );
-
-
-                /*
-                 * Mobile gesture.
-                 */
-
-                this.addMobileGesture(
-                    link,
-                    ancestor.file,
-                    {
-                        onTap:
-                            async () => {
-
-                                await this.openInMainPane(
-                                    ancestor.file
-                                );
-                            }
-                    }
-                );
-
-
-                /*
-                 * =================================================
-                 * ARROW LEFT CLICK
-                 * =================================================
-                 */
-
-                arrow.addEventListener(
-                    "click",
-                    async event => {
-
-                        event.preventDefault();
-
-                        event.stopPropagation();
-
-
-                        await this.openInMainPane(
-                            ancestor.file
-                        );
-                    }
-                );
-
-
-                /*
-                 * Arrow middle click.
-                 */
-
-                arrow.addEventListener(
-                    "mousedown",
-                    async event => {
-
-                        if (
-                            event.button !== 1
-                        ) {
-                            return;
-                        }
-
-
-                        event.preventDefault();
-
-                        event.stopPropagation();
-
-
-                        await this.openInNewPane(
-                            ancestor.file
-                        );
-                    }
-                );
-
-
-                /*
-                 * Arrow right click.
-                 */
-
-                arrow.addEventListener(
-                    "contextmenu",
-                    async event => {
-
-                        event.preventDefault();
-
-                        event.stopPropagation();
-
-
-                        this.ignoreNextActiveLeafChange =
-                            true;
-
-
-                        this.setRootPath(
-                            ancestor.file.path
-                        );
-
-
-                        await this.openInMainPane(
-                            ancestor.file
-                        );
-
-
-                        this.renderNavigation();
-                    }
-                );
-
-
-                /*
-                 * Arrow mobile gesture.
-                 */
-
-                this.addMobileGesture(
-                    arrow,
-                    ancestor.file,
-                    {
-                        onTap:
-                            async () => {
-
-                                await this.openInMainPane(
-                                    ancestor.file
-                                );
-                            }
-                    }
-                );
-
-
-                /*
-                 * Separator.
-                 */
-
-                const separator =
-                    backNav.createDiv();
-
-                separator.style.height =
-                    "1px";
-
-                separator.style.backgroundColor =
-                    "var(--background-modifier-border)";
-
-                separator.style.margin =
-                    "0";
-            }
-        );
+    /* ---------- Afișare ---------- */
+
+    createNoteCount(parent, count) {
+        const element = parent.createEl("span");
+
+        element.textContent = ` (${count}N)`;
+        element.style.marginLeft = "4px";
+        element.style.color = "var(--text-muted)";
+        element.style.fontSize = "0.85em";
     }
-
-
-    /*
-     * =========================================================
-     * OPEN NOTE IN MAIN PANE
-     * =========================================================
-     */
-
-    async openInMainPane(file) {
-
-        const leaves =
-            this.app.workspace
-                .getLeavesOfType(
-                    "markdown"
-                );
-
-
-        const navigationLeaves =
-            this.app.workspace
-                .getLeavesOfType(
-                    VIEW_TYPE_KNOWLEDGE_NAVIGATION
-                );
-
-
-        /*
-         * Find a Markdown leaf that is not
-         * the navigation pane.
-         */
-
-        let targetLeaf =
-            leaves.find(
-                leaf =>
-                    !navigationLeaves.includes(
-                        leaf
-                    )
-            );
-
-
-        /*
-         * If there is no Markdown leaf,
-         * create another leaf.
-         */
-
-        if (!targetLeaf) {
-
-            targetLeaf =
-                this.app.workspace
-                    .getLeaf(false);
-        }
-
-
-        if (targetLeaf) {
-
-            await targetLeaf.openFile(
-                file
-            );
-        }
-    }
-
-
-    /*
-     * =========================================================
-     * OPEN NOTE IN NEW PANE
-     * =========================================================
-     *
-     * Desktop:
-     *     Creates a split.
-     *
-     * Mobile:
-     *     Obsidian decides how the new leaf
-     *     is placed according to the mobile layout.
-     */
-
-    async openInNewPane(file) {
-
-        const leaf =
-            this.app.workspace.getLeaf(
-                "split"
-            );
-
-
-        if (!leaf) {
-            return;
-        }
-
-
-        await leaf.openFile(
-            file
-        );
-    }
-
-
-    /*
-     * =========================================================
-     * LOAD ALL MARKDOWN FILES
-     * =========================================================
-     */
-
-    getPages() {
-
-        const files =
-            this.app.vault
-                .getMarkdownFiles();
-
-
-        return files.map(
-            file => ({
-                file
-            })
-        );
-    }
-
-
-    /*
-     * =========================================================
-     * BUILD LINK INDEX
-     * =========================================================
-     *
-     * Child -> Parent is determined by normal
-     * Obsidian wikilinks.
-     *
-     * Example:
-     *
-     * Georg Cantor.md
-     *
-     *     [[Mathematicians]]
-     *
-     * becomes:
-     *
-     * Mathematicians
-     *     -> Georg Cantor
-     */
-
-    buildParentIndex(pages) {
-
-        const childrenByParent =
-            new Map();
-
-
-        const parentsByPage =
-            new Map();
-
-
-        /*
-         * Fast path lookup.
-         */
-
-        const pageByPath =
-            new Map();
-
-
-        for (const page of pages) {
-
-            pageByPath.set(
-                page.file.path,
-                page
-            );
-        }
-
-
-        /*
-         * Read Obsidian metadata.
-         */
-
-        for (const page of pages) {
-
-            const cache =
-                this.app.metadataCache
-                    .getFileCache(
-                        page.file
-                    );
-
-
-            if (
-                !cache ||
-                !cache.links
-            ) {
-                continue;
-            }
-
-
-            /*
-             * Every real wikilink.
-             */
-
-            for (
-                const linkInfo
-                of cache.links
-            ) {
-
-                const targetFile =
-                    this.app.metadataCache
-                        .getFirstLinkpathDest(
-                            linkInfo.link,
-                            page.file.path
-                        );
-
-
-                if (!targetFile) {
-                    continue;
-                }
-
-
-                /*
-                 * Only Markdown notes participate.
-                 */
-
-                if (
-                    targetFile.extension !== "md"
-                ) {
-                    continue;
-                }
-
-
-                const parentPage =
-                    pageByPath.get(
-                        targetFile.path
-                    );
-
-
-                if (!parentPage) {
-                    continue;
-                }
-
-
-                /*
-                 * Parent -> Child.
-                 */
-
-                let children =
-                    childrenByParent.get(
-                        targetFile.path
-                    );
-
-
-                if (!children) {
-
-                    children = [];
-
-                    childrenByParent.set(
-                        targetFile.path,
-                        children
-                    );
-                }
-
-
-                if (
-                    !children.some(
-                        child =>
-                            child.file.path ===
-                            page.file.path
-                    )
-                ) {
-
-                    children.push(
-                        page
-                    );
-                }
-
-
-                /*
-                 * Child -> Parent.
-                 */
-
-                let parents =
-                    parentsByPage.get(
-                        page.file.path
-                    );
-
-
-                if (!parents) {
-
-                    parents = [];
-
-                    parentsByPage.set(
-                        page.file.path,
-                        parents
-                    );
-                }
-
-
-                if (
-                    !parents.some(
-                        parent =>
-                            parent.file.path ===
-                            parentPage.file.path
-                    )
-                ) {
-
-                    parents.push(
-                        parentPage
-                    );
-                }
-            }
-        }
-
-
-        /*
-         * Alphabetical children.
-         */
-
-        for (
-            const children
-            of childrenByParent.values()
-        ) {
-
-            children.sort(
-                (a, b) =>
-                    a.file.basename.localeCompare(
-                        b.file.basename
-                    )
-            );
-        }
-
-
-        return {
-            childrenByParent,
-            parentsByPage
-        };
-    }
-
-
-    /*
-     * =========================================================
-     * GET CHILDREN
-     * =========================================================
-     */
-
-    getChildren(page) {
-
-        return this.childrenByParent.get(
-            page.file.path
-        ) || [];
-    }
-
-
-    /*
-     * =========================================================
-     * RENDER NAVIGATION
-     * =========================================================
-     */
 
     renderNavigation() {
+        const container = this.containerEl.children[1];
 
-        const container =
-            this.containerEl.children[1];
-
-
-        if (!container) {
-            return;
-        }
-
+        if (!container) return;
 
         container.empty();
+        container.style.padding = "8px 10px 20px 0px";
 
+        const pages = this.getPages();
+        const indexes = this.buildParentIndex(pages);
 
-        container.style.padding =
-            "8px 10px 20px 0px";
+        this.childrenByParent = indexes.childrenByParent;
+        this.parentsByPage = indexes.parentsByPage;
 
+        const tree = this.getTree();
+        this.shownTree = tree;
 
-        const pages =
-            this.getPages();
+        const rootPath = tree.root;
+        let currentPage = null;
 
-
-        const indexes =
-            this.buildParentIndex(
-                pages
-            );
-
-
-        this.childrenByParent =
-            indexes.childrenByParent;
-
-
-        this.parentsByPage =
-            indexes.parentsByPage;
-
-
-        /*
-         * Manual root has priority.
-         */
-
-        let currentPage =
-            null;
-
-
-        const rootPath =
-            this.getRootPath();
-
-
-        if (rootPath) {
-
+        if (rootPath && rootPath !== TOP_LEVEL) {
             currentPage =
-                pages.find(
-                    page =>
-                        page.file.path ===
-                        rootPath
-                ) || null;
+                pages.find(page => page.file.path === rootPath) || null;
         }
 
-
-        /*
-         * Otherwise follow active page.
-         */
-
-        if (!currentPage) {
-
-            currentPage =
-                this.getCurrentPage();
+        if (!currentPage && rootPath !== TOP_LEVEL) {
+            currentPage = this.getCurrentPage();
         }
 
-
-        /*
-         * No active Markdown page:
-         * show top-level notes.
-         */
+        // Fixează ce e afișat, ca re-randările să nu schimbe arborele
+        tree.root = currentPage ? currentPage.file.path : TOP_LEVEL;
 
         if (!currentPage) {
-
-            const roots =
-                pages.filter(
-                    page =>
-                        !this.parentsByPage.has(
-                            page.file.path
-                        )
-                );
-
-
-            for (const root of roots) {
-
-                this.renderNode(
-                    container,
-                    root,
-                    0
-                );
-            }
-
+            pages
+                .filter(page => !this.parentsByPage.has(page.file.path))
+                .forEach(page => this.renderNode(container, page, 0));
 
             return;
         }
 
-
-        /*
-         * Back navigation.
-         */
-
-        this.renderBackNavigation(
-            container,
-            currentPage
-        );
-
-
-        /*
-         * Current page becomes the
-         * starting point of the tree.
-         */
-
-        this.renderNode(
-            container,
-            currentPage,
-            0
-        );
+        this.renderBackNavigation(container, currentPage);
+        this.renderNode(container, currentPage, 0);
     }
 
+    renderBackNavigation(container, currentPage) {
+        const ancestors = this.getAncestorPages(currentPage, 2);
 
-    /*
-     * =========================================================
-     * RENDER ONE NODE
-     * =========================================================
-     */
+        if (ancestors.length === 0) return;
 
-    renderNode(
-        container,
-        page,
-        level,
-        path = new Set()
-    ) {
+        const backNav = container.createDiv();
+        backNav.style.marginBottom = "5px";
 
-        /*
-         * Prevent circular relationships.
-         */
+        // Categoria cea mai înaltă apare prima
+        [...ancestors].reverse().forEach(ancestor => {
+            const row = backNav.createDiv();
 
-        if (
-            path.has(
-                page.file.path
-            )
-        ) {
-            return;
-        }
+            row.style.display = "flex";
+            row.style.alignItems = "center";
+            row.style.height = "23px";
+            row.style.minHeight = "23px";
+            row.style.padding = "0";
 
+            const arrow = row.createEl("span");
 
-        const nextPath =
-            new Set(path);
+            arrow.textContent = "◀";
+            arrow.style.display = "inline-flex";
+            arrow.style.alignItems = "center";
+            arrow.style.justifyContent = "center";
+            arrow.style.width = "18px";
+            arrow.style.minWidth = "18px";
+            arrow.style.fontSize = "10px";
+            arrow.style.fontWeight = "bold";
+            arrow.style.color = "var(--text-muted)";
+            arrow.style.cursor = "pointer";
 
+            const link = row.createEl("a");
 
-        nextPath.add(
-            page.file.path
-        );
+            link.textContent = ancestor.file.basename;
+            link.href = "#";
+            link.style.cursor = "pointer";
+            link.style.textDecoration = "none";
 
+            this.createNoteCount(row, this.getChildren(ancestor).length);
 
-        const children =
-            this.getChildren(
-                page
-            );
+            this.bindNoteActions(arrow, ancestor.file);
+            this.bindNoteActions(link, ancestor.file);
 
+            const separator = backNav.createDiv();
 
-        /*
-         * =====================================================
-         * BRANCH
-         * =====================================================
-         */
-
-        const branch =
-            container.createDiv();
-
-
-        branch.style.position =
-            "relative";
-
-
-        branch.style.left =
-            "10px";
-
-
-        /*
-         * =====================================================
-         * ROW
-         * =====================================================
-         */
-
-        const row =
-            branch.createDiv();
-
-
-        row.style.position =
-            "relative";
-
-
-        row.style.left =
-            "0px";
-
-
-        row.style.display =
-            "flex";
-
-
-        row.style.alignItems =
-            "center";
-
-
-        row.style.minHeight =
-            "28px";
-
-
-        row.style.paddingLeft =
-            "0px";
-
-
-        /*
-         * =====================================================
-         * CONTENT
-         * =====================================================
-         */
-
-        const content =
-            row.createDiv();
-
-
-        content.style.display =
-            "flex";
-
-
-        content.style.alignItems =
-            "center";
-
-
-        /*
-         * =====================================================
-         * ARROW
-         * =====================================================
-         */
-
-        const arrow =
-            content.createEl(
-                "span"
-            );
-
-
-        arrow.style.width =
-            "18px";
-
-
-        arrow.style.minWidth =
-            "18px";
-
-
-        arrow.style.display =
-            "inline-flex";
-
-
-        arrow.style.alignItems =
-            "center";
-
-
-        arrow.style.justifyContent =
-            "center";
-
-
-        arrow.style.fontSize =
-            "12px";
-
-
-        if (
-            children.length > 0
-        ) {
-
-            arrow.textContent =
-                level < 1
-                    ? "▼"
-                    : "▶";
-
-
-            arrow.style.cursor =
-                "pointer";
-
-
-            arrow.style.color =
-                "var(--text-normal)";
-
-        } else {
-
-            arrow.textContent =
-                "▶";
-
-
-            arrow.style.opacity =
-                "0.25";
-
-
-            arrow.style.cursor =
-                "default";
-        }
-
-
-        /*
-         * =====================================================
-         * NOTE LINK
-         * =====================================================
-         */
-
-        const link =
-            content.createEl(
-                "a"
-            );
-
-
-        link.className =
-            "internal-link";
-
-
-        link.textContent =
-            page.file.basename;
-
-
-        link.dataset.href =
-            page.file.path;
-
-
-        link.href =
-            page.file.path;
-
-
-        link.style.cursor =
-            "pointer";
-
-
-        /*
-         * =====================================================
-         * CHILDREN
-         * =====================================================
-         */
-
-        let childContainer =
-            null;
-
-
-        if (
-            children.length > 0
-        ) {
-
-            childContainer =
-                branch.createDiv();
-
-
-            childContainer.style.position =
-                "relative";
-
-
-            childContainer.style.display =
-                level < 1
-                    ? "block"
-                    : "none";
-
-
-            childContainer.style.marginLeft =
-                "4.2px";
-
-
-            /*
-             * Vertical hierarchy line.
-             */
-
-            const line =
-                childContainer.createDiv();
-
-
-            line.style.position =
-                "absolute";
-
-
-            line.style.left =
-                "5px";
-
-
-            line.style.top =
-                "0";
-
-
-            line.style.bottom =
-                "0";
-
-
-            line.style.width =
-                "2px";
-
-
-            line.style.backgroundColor =
+            separator.style.height = "1px";
+            separator.style.backgroundColor =
                 "var(--background-modifier-border)";
+            separator.style.margin = "0";
+        });
+    }
 
+    renderNode(container, page, level, path = new Set()) {
+        // Previne relațiile circulare
+        if (path.has(page.file.path)) return;
 
-            /*
-             * Children container.
-             */
+        const nextPath = new Set(path);
+        nextPath.add(page.file.path);
 
-            const childrenContainer =
-                childContainer.createDiv();
+        const children = this.getChildren(page);
+        const hasChildren = children.length > 0;
 
+        const key = [...nextPath].join(">");
+        const tree = this.shownTree;
+        const isOpen = tree.openState.get(key) ?? level < 1;
 
-            childrenContainer.style.marginLeft =
-                "0";
+        const branch = container.createDiv();
 
+        branch.style.position = "relative";
+        branch.style.left = level === 0 ? "0px" : "10px";
 
-            childrenContainer.style.paddingLeft =
-                "0";
+        const row = branch.createDiv();
 
+        row.style.position = "relative";
+        row.style.display = "flex";
+        row.style.alignItems = "center";
+        row.style.minHeight = "24px";
+        row.style.paddingLeft = "0px";
 
-            for (
-                const child
-                of children
-            ) {
+        const content = row.createDiv();
 
-                this.renderNode(
-                    childrenContainer,
-                    child,
-                    level + 1,
-                    nextPath
-                );
-            }
+        content.style.display = "flex";
+        content.style.alignItems = "center";
+
+        const arrow = content.createEl("span");
+
+        arrow.style.width = "18px";
+        arrow.style.minWidth = "18px";
+        arrow.style.display = "inline-flex";
+        arrow.style.alignItems = "center";
+        arrow.style.justifyContent = "center";
+        arrow.style.fontSize = "12px";
+
+        if (hasChildren) {
+            arrow.textContent = isOpen ? "▼" : "▶";
+            arrow.style.cursor = "pointer";
+            arrow.style.color = "var(--text-normal)";
+        } else {
+            arrow.textContent = "▶";
+            arrow.style.opacity = "0.25";
+            arrow.style.cursor = "default";
         }
 
+        const link = content.createEl("a");
 
-        /*
-         * =====================================================
-         * EXPAND / COLLAPSE
-         * =====================================================
-         */
+        link.className = "internal-link";
+        link.textContent = page.file.basename;
+        link.dataset.href = page.file.path;
+        link.href = page.file.path;
+        link.style.cursor = "pointer";
 
-        if (
-            children.length > 0
-        ) {
+        this.createNoteCount(content, children.length);
+        this.bindNoteActions(link, page.file);
 
-            arrow.addEventListener(
-                "click",
-                event => {
+        if (!hasChildren) return;
 
-                    event.stopPropagation();
+        const childContainer = branch.createDiv();
 
+        childContainer.style.position = "relative";
+        childContainer.style.display = isOpen ? "block" : "none";
+        childContainer.style.marginLeft = "4.2px";
 
-                    const expanded =
-                        childContainer.style.display !==
-                        "none";
+        // Linia verticală a ierarhiei
+        const line = childContainer.createDiv();
 
+        line.style.position = "absolute";
+        line.style.left = "5px";
+        line.style.top = "0";
+        line.style.bottom = "0";
+        line.style.width = "2px";
+        line.style.backgroundColor = "var(--background-modifier-border)";
 
-                    if (expanded) {
+        const childrenContainer = childContainer.createDiv();
 
-                        childContainer.style.display =
-                            "none";
-
-
-                        arrow.textContent =
-                            "▶";
-
-                    } else {
-
-                        childContainer.style.display =
-                            "block";
-
-
-                        arrow.textContent =
-                            "▼";
-                    }
-                }
-            );
+        for (const child of children) {
+            this.renderNode(childrenContainer, child, level + 1, nextPath);
         }
 
+        arrow.addEventListener("click", event => {
+            event.stopPropagation();
 
-        /*
-         * =====================================================
-         * DESKTOP LEFT CLICK
-         * =====================================================
-         *
-         * Only opens the page.
-         *
-         * The active-leaf-change event will then
-         * automatically make the tree follow it.
-         */
+            const expanded = childContainer.style.display !== "none";
 
-        link.addEventListener(
-            "click",
-            async event => {
-
-                if (
-                    event.ctrlKey ||
-                    event.metaKey ||
-                    event.shiftKey ||
-                    event.altKey
-                ) {
-                    return;
-                }
-
-
-                event.preventDefault();
-
-
-                await this.openInMainPane(
-                    page.file
-                );
-            }
-        );
-
-
-        /*
-         * =====================================================
-         * DESKTOP MIDDLE CLICK
-         * =====================================================
-         *
-         * Opens the page in a new pane.
-         */
-
-        link.addEventListener(
-            "mousedown",
-            async event => {
-
-                if (
-                    event.button !== 1
-                ) {
-                    return;
-                }
-
-
-                event.preventDefault();
-
-                event.stopPropagation();
-
-
-                await this.openInNewPane(
-                    page.file
-                );
-            }
-        );
-
-
-        /*
-         * =====================================================
-         * DESKTOP RIGHT CLICK
-         * =====================================================
-         *
-         * Changes the navigation root.
-         */
-
-        link.addEventListener(
-            "contextmenu",
-            async event => {
-
-                event.preventDefault();
-
-                event.stopPropagation();
-
-
-                /*
-                 * This active page change is intentional.
-                 */
-
-                this.ignoreNextActiveLeafChange =
-                    true;
-
-
-                this.setRootPath(
-                    page.file.path
-                );
-
-
-                await this.openInMainPane(
-                    page.file
-                );
-
-
-                this.renderNavigation();
-            }
-        );
-
-
-        /*
-         * =====================================================
-         * MOBILE GESTURES
-         * =====================================================
-         */
-
-        this.addMobileGesture(
-            link,
-            page.file,
-            {
-                onTap:
-                    async () => {
-
-                        await this.openInMainPane(
-                            page.file
-                        );
-                    }
-            }
-        );
+            tree.openState.set(key, !expanded);
+            childContainer.style.display = expanded ? "none" : "block";
+            arrow.textContent = expanded ? "▶" : "▼";
+        });
     }
 }
 
 
-/*
- * =============================================================
- * PLUGIN
- * =============================================================
- */
+// Fereastra de căutare a pluginului (se pune pe Ctrl+O)
+class PageSearchModal extends FuzzySuggestModal {
 
-module.exports =
-class KnowledgeNavigationPlugin
-    extends Plugin {
+    constructor(plugin) {
+        super(plugin.app);
 
+        this.plugin = plugin;
+        this.files = new WeakMap();          // rând din listă -> notiță
+        this.setPlaceholder("Search page...");
+
+        // Textul de ajutor din partea de jos a ferestrei
+        this.setInstructions([
+            { command: "Left click (Enter)", purpose: "open in current tab, keep tree" },
+            { command: "Right click (Shift+Enter)", purpose: "open in current tab, change tree" },
+            { command: "Middle click (Ctrl+Enter)", purpose: "open in new tab, change tree" }
+        ]);
+
+        // Unul sub altul, cu spațiu mic între rânduri
+        const help = this.modalEl.querySelector(".prompt-instructions");
+
+        if (help) {
+            help.style.flexDirection = "column";
+            help.style.alignItems = "flex-start";
+            help.style.gap = "0";
+            help.style.lineHeight = "1.2";
+        }
+
+        // Rotiță și click dreapta, prinse înaintea oricui (window, capture)
+        this.onMouse = event => {
+            const type = event.type;
+            const special = type === "contextmenu" ||
+                event.button === 1 || event.button === 2;
+
+            if (!special) return;
+
+            const row = event.target.closest?.(".suggestion-item");
+            const file = row && this.files.get(row);
+
+            if (!file) return;
+
+            event.preventDefault();
+            event.stopImmediatePropagation();
+
+            if (
+                type === "contextmenu" ||
+                (type === "mouseup" && event.button === 2)
+            ) {
+                this.pick(file, false);          // dreapta
+            } else if (type === "auxclick" && event.button === 1) {
+                this.pick(file, true);           // rotiță
+            }
+        };
+
+        // Rezervă din tastatură: Shift+Enter = ca un click dreapta
+        this.scope.register(["Shift"], "Enter", event => {
+            this.chooser.useSelectedItem(event);
+            return false;
+        });
+
+        // Ctrl/Cmd+Enter: tab nou, cu arborele paginii alese
+        this.scope.register(["Mod"], "Enter", event => {
+            this.chooser.useSelectedItem(event);
+            return false;
+        });
+    }
+
+    onOpen() {
+        super.onOpen();
+        this.picked = false;
+
+        for (const type of ["mousedown", "mouseup", "auxclick", "contextmenu"]) {
+            window.addEventListener(type, this.onMouse, true);
+        }
+    }
+
+    onClose() {
+        // Puțin mai târziu, ca să prindă și restul aceluiași click
+        setTimeout(() => {
+            for (const type of ["mousedown", "mouseup", "auxclick", "contextmenu"]) {
+                window.removeEventListener(type, this.onMouse, true);
+            }
+        }, 0);
+
+        super.onClose();
+    }
+
+    // Prima apare ultima pagină accesată, apoi celelalte deschise recent
+    getItems() {
+        const recent = this.app.workspace.getLastOpenFiles();
+        const current = this.app.workspace.getActiveFile()?.path;
+        const rank = file => {
+            if (file.path === current) return -1;
+
+            const index = recent.indexOf(file.path);
+            return index === -1 ? recent.length : index;
+        };
+
+        return this.app.vault
+            .getMarkdownFiles()
+            .sort((a, b) => rank(a) - rank(b));
+    }
+
+    // Se caută după cale/nume și după aliases
+    getItemText(file) {
+        const aliases = this.app.metadataCache
+            .getFileCache(file)?.frontmatter?.aliases;
+
+        return [file.path.replace(/\.md$/, ""), ...[aliases ?? []].flat()]
+            .join(" ");
+    }
+
+    renderSuggestion(match, element) {
+        const file = match.item;
+
+        this.files.set(element, file);
+        element.createDiv({ text: file.path.replace(/\.md$/, "") });
+    }
+
+    // Mai întâi se închide fereastra, apoi se deschide pagina (o singură dată)
+    pick(file, inNewTab, changeTree = true) {
+        if (this.picked) return;
+
+        this.picked = true;
+
+        setTimeout(() => {
+            this.close();
+            this.plugin.openFromSearch(file, inNewTab, changeTree);
+        }, 0);
+    }
+
+    // Obsidian ajunge aici la Enter și click stânga (uneori și la dreapta)
+    selectSuggestion(match, event) {
+        const right = event.type === "contextmenu" ||
+            event.button === 2 || event.shiftKey;
+        const inNewTab =
+            event.button === 1 || event.ctrlKey || event.metaKey;
+
+        this.pick(match.item, !!inNewTab && !right, !!(right || inNewTab));
+    }
+
+    onChooseItem() {}
+}
+
+
+module.exports = class KnowledgeNavigationPlugin extends Plugin {
 
     async onload() {
-
-        /*
-         * =====================================================
-         * PRINT HIDING
-         * =====================================================
-         */
-
-        this.registerMarkdownPostProcessor(
-            element => {
-
-                const elements =
-                    element.querySelectorAll(
-                        "p"
-                    );
-
-
-                let insideParentBlock =
-                    false;
-
-
-                for (
-                    const el of elements
-                ) {
-
-                    const text =
-                        el.textContent.trim();
-
-
-                    /*
-                     * Start of parent block.
-                     */
-
-                    if (
-                        !insideParentBlock &&
-                        text.startsWith(
-                            "//PARENTS"
-                        )
-                    ) {
-
-                        el.classList.add(
-                            "knowledge-parent-print-hidden"
-                        );
-
-
-                        if (
-                            text.endsWith(
-                                "//"
-                            )
-                        ) {
-
-                            insideParentBlock =
-                                false;
-
-                        } else {
-
-                            insideParentBlock =
-                                true;
-                        }
-
-
-                        continue;
-                    }
-
-
-                    /*
-                     * Inside parent block.
-                     */
-
-                    if (
-                        insideParentBlock
-                    ) {
-
-                        el.classList.add(
-                            "knowledge-parent-print-hidden"
-                        );
-
-
-                        if (
-                            text === "//" ||
-                            text.endsWith("//")
-                        ) {
-
-                            insideParentBlock =
-                                false;
-                        }
-                    }
-                }
-            }
-        );
-
-
-        /*
-         * =====================================================
-         * VIEW
-         * =====================================================
-         */
-
         this.registerView(
             VIEW_TYPE_KNOWLEDGE_NAVIGATION,
-            leaf =>
-                new KnowledgeNavigationView(
-                    leaf
-                )
+            leaf => new KnowledgeNavigationView(leaf)
         );
-
-
-        /*
-         * =====================================================
-         * RIBBON
-         * =====================================================
-         */
 
         this.addRibbonIcon(
             "network",
             "Open Knowledge Navigation",
-            () => {
-
-                this.activateView();
-            }
+            () => this.activateView()
         );
 
-
-        /*
-         * =====================================================
-         * COMMAND
-         * =====================================================
-         */
+        this.addCommand({
+            id: "open-knowledge-navigation",
+            name: "Open Knowledge Navigation",
+            callback: () => this.activateView()
+        });
 
         this.addCommand({
-
-            id:
-                "open-knowledge-navigation",
-
-            name:
-                "Open Knowledge Navigation",
-
-            callback:
-                () => {
-
-                    this.activateView();
-                }
+            id: "search-page",
+            name: "Search page",
+            callback: () => new PageSearchModal(this).open()
         });
     }
 
+    async openFromSearch(file, inNewTab, changeTree) {
+        const view = this.app.workspace
+            .getLeavesOfType(VIEW_TYPE_KNOWLEDGE_NAVIGATION)[0]?.view;
 
-    /*
-     * =========================================================
-     * ACTIVATE VIEW
-     * =========================================================
-     */
+        if (view instanceof KnowledgeNavigationView) {
+            // Fără nicio notiță deschisă, arborele se face pentru pagină
+            if (changeTree || view.followNextNote) {
+                await view.openWithOwnTree(file, inNewTab);
+            } else {
+                await view.openInCurrentTab(file);
+            }
+            return;
+        }
+
+        // Arborele nu este deschis: doar deschide pagina
+        await this.app.workspace
+            .getLeaf(inNewTab ? "tab" : false)
+            .openFile(file);
+    }
 
     async activateView() {
+        const existing = this.app.workspace
+            .getLeavesOfType(VIEW_TYPE_KNOWLEDGE_NAVIGATION);
 
-        const existing =
-            this.app.workspace
-                .getLeavesOfType(
-                    VIEW_TYPE_KNOWLEDGE_NAVIGATION
-                );
-
-
-        if (
-            existing.length > 0
-        ) {
-
-            this.app.workspace
-                .revealLeaf(
-                    existing[0]
-                );
-
-
-            const view =
-                existing[0].view;
-
-
-            if (
-                view &&
-                typeof view.renderNavigation ===
-                    "function"
-            ) {
-
-                view.renderNavigation();
-            }
-
-
+        if (existing.length > 0) {
+            this.app.workspace.revealLeaf(existing[0]);
+            existing[0].view?.renderNavigation?.();
             return;
         }
 
+        const leaf = this.app.workspace.getRightLeaf(false);
 
-        const leaf =
-            this.app.workspace
-                .getRightLeaf(false);
-
-
-        if (!leaf) {
-            return;
-        }
-
+        if (!leaf) return;
 
         await leaf.setViewState({
-
-            type:
-                VIEW_TYPE_KNOWLEDGE_NAVIGATION,
-
-            active:
-                true
+            type: VIEW_TYPE_KNOWLEDGE_NAVIGATION,
+            active: true
         });
 
-
-        this.app.workspace
-            .revealLeaf(
-                leaf
-            );
+        this.app.workspace.revealLeaf(leaf);
     }
 };
